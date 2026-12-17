@@ -1,0 +1,104 @@
+BADMINTON HUB - PHASE TWO ADDITION
+==================================
+
+PURPOSE
+Phase Two turns the Phase One identity, organisation and membership foundation
+into a working badminton operations platform. It adds sports profiles,
+competitions, match records, training attendance, communications and a
+wallet/transaction foundation.
+
+WHAT THE INSTALLER ADDS
+1. sport app
+   - PlayerProfile linked one-to-one to the Phase One custom user.
+   - Seasons and competitions.
+   - Player competition entries and doubles partner reference.
+   - Match scheduling and result fields.
+   - Training sessions and attendance.
+
+2. communications app
+   - Direct, group, team and announcement conversation types.
+   - Conversation participants and membership records.
+   - Messages with edit/delete timestamps.
+   - Published announcements.
+   - User notifications and read timestamps.
+
+3. finance app
+   - Wallet records for player, team or organisation ownership.
+   - Wallet transaction ledger with positive amounts, status and references.
+   - PaymentIntent records for M-Pesa, bank, cash and internal payment methods.
+   - The finance API exposes a user's own player wallet and transaction history.
+
+API ROUTES (all under /api/v1/)
+Sport:
+  GET/PATCH  sport/profile/
+  GET        sport/seasons/
+  GET/POST   sport/competitions/
+  GET/POST   sport/competition-entries/
+  GET        sport/matches/
+  GET/POST   sport/training-sessions/
+  GET/POST   sport/training-attendance/
+
+Communications:
+  GET/POST   communications/conversations/
+  GET/POST   communications/conversations/<conversation_id>/messages/
+  GET        communications/announcements/
+  GET        communications/notifications/
+  PATCH      communications/notifications/<id>/read/
+
+Finance:
+  GET        finance/wallets/me/
+  GET        finance/wallets/me/transactions/
+
+INSTALLATION
+Run the installer from any directory. It expects Phase One at:
+  ~/projects/BADMINTON_HUB
+Override with:
+  BADMINTON_HUB_DIR=/absolute/path/to/BADMINTON_HUB ./badminton_hub_phase2.sh
+
+The installer:
+- Detects manage.py, settings.py and the root urls.py.
+- Backs up settings.py and urls.py to .phase2_backups/.
+- Creates three Django apps without overwriting existing app files.
+- Adds the apps and API URL includes idempotently.
+- Creates and applies database migrations.
+- Runs Django system checks.
+
+IMPORTANT LIMITATIONS / SECURITY
+- This is an integration-ready development phase, not a production release.
+- No live M-Pesa STK Push, bank API, payouts or money movement is enabled.
+  PaymentIntent is a provider-neutral record only. Add Daraja credentials,
+  signed callback validation, idempotency, reconciliation and audit controls
+  before any real payments.
+- Wallet balances are not stored as editable totals. Derive balances from
+  completed ledger transactions in a later finance service; never let clients
+  directly create credits/debits.
+- Team/organisation wallet ownership uses a UUID reference to the Phase One
+  organisation record so this phase does not assume its internal model fields.
+- Conversation creation currently adds only its creator as participant.
+  A participant-management endpoint and strict role-based moderation are
+  required before broad deployment.
+- Competition, match, training and announcement write permissions are basic
+  authenticated-user permissions. Add organisation-scoped roles and approval
+  rules before production.
+- Add pagination, throttling, audit logs, object-level permissions, tests,
+  backups, HTTPS, secrets management and privacy/consent workflows.
+- Messaging is database-backed REST polling, not realtime WebSockets yet.
+- File uploads, push notifications, email/SMS delivery and M-Pesa callbacks
+  are future integrations.
+
+AFTER INSTALLATION
+1. Activate the same virtual environment used for Phase One.
+2. Start the backend using ./scripts/run_backend.sh.
+3. Open /admin/ and inspect the new Sport, Communications and Finance models.
+4. Create a Season and Competition in Django admin before using competition
+   registration endpoints.
+5. Create a player profile through /api/v1/sport/profile/.
+6. Test endpoints using an authenticated session/token supported by Phase One.
+7. Keep the generated .phase2_backups directory until the merge is verified.
+
+ROLLBACK
+If the merge fails, restore settings.py and urls.py from the timestamped folder
+inside .phase2_backups. The migration files and new app directories are additive.
+For a database rollback, inspect migration names first and use Django's
+migrate command deliberately; do not delete migration history or database
+tables blindly.

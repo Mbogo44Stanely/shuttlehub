@@ -1,0 +1,42 @@
+from rest_framework import serializers
+from .models import PlayerProfile, Season, Competition, CompetitionEntry, Match, TrainingSession, TrainingAttendance
+
+class PlayerProfileSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PlayerProfile
+        exclude = ["user"]
+
+class SeasonSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Season
+        fields = "__all__"
+
+class CompetitionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Competition
+        fields = "__all__"
+        read_only_fields = ["created_by"]
+
+class CompetitionEntrySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CompetitionEntry
+        fields = "__all__"
+        read_only_fields = ["player", "entry_status"]
+
+class MatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Match
+        fields = "__all__"
+        read_only_fields = ["recorded_by"]
+
+class TrainingSessionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TrainingSession
+        fields = "__all__"
+        read_only_fields = ["created_by"]
+
+class TrainingAttendanceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TrainingAttendance
+        fields = "__all__"
+        read_only_fields = ["marked_by"]

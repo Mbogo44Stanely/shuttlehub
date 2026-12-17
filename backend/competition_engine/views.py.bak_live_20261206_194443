@@ -1,0 +1,135 @@
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import generics, permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from sport.models import Competition, CompetitionEntry
+from .models import CompetitionManager, CompetitionDivision, EngineMatch, CompetitionCourt, CompetitionEvent
+from .serializers import *
+from .engine import generate_draw, record_result, round_robin_standings
+
+def can_manage(user, competition):
+    return user.is_staff or user.is_superuser or CompetitionManager.objects.filter(competition=competition, user=user).exists()
+
+class CompetitionManagerListCreateView(generics.ListCreateAPIView):
+    serializer_class = CompetitionManagerSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CompetitionManager.objects.filter(competition_id=self.kwargs["competition_id"])
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not (self.request.user.is_staff or self.request.user.is_superuser):
+            raise PermissionDenied("Only platform staff can appoint competition managers.")
+        serializer.save(competition=competition)
+
+class DivisionListCreateView(generics.ListCreateAPIView):
+    serializer_class = CompetitionDivisionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CompetitionDivision.objects.filter(competition_id=self.kwargs["competition_id"])
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to manage this competition.")
+        serializer.save(competition=competition, created_by=self.request.user)
+
+class DrawGenerateView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    def post(self, request, division_id):
+        division = get_object_or_404(CompetitionDivision, pk=division_id)
+        if not can_manage(request.user, division.competition):
+            raise PermissionDenied("You are not authorised to generate this draw.")
+        division = generate_draw(division, request.user)
+        return Response({"message": "Draw generated.", "division_id": str(division.pk), "status": division.status}, status=status.HTTP_201_CREATED)
+
+class DivisionDetailView(generics.RetrieveAPIView):
+    serializer_class = CompetitionDivisionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    queryset = CompetitionDivision.objects.all()
+
+class DivisionDrawView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    def get(self, request, division_id):
+        division = get_object_or_404(CompetitionDivision, pk=division_id)
+        rounds = []
+        for rnd in division.rounds.all():
+            rounds.append({"round": CompetitionRoundSerializer(rnd).data, "matches": EngineMatchSerializer(rnd.matches.select_related("participant_a__entry__player", "participant_b__entry__player", "winner__entry__player").prefetch_related("games"), many=True).data})
+        return Response({"division": CompetitionDivisionSerializer(division).data, "participants": DrawParticipantSerializer(division.participants.select_related("entry__player", "entry__partner"), many=True).data, "rounds": rounds})
+
+class MatchListView(generics.ListAPIView):
+    serializer_class = EngineMatchSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        qs = EngineMatch.objects.select_related("division", "round", "participant_a__entry__player", "participant_a__entry__partner", "participant_b__entry__player", "participant_b__entry__partner", "winner__entry__player").prefetch_related("games")
+        if self.request.query_params.get("division"):
+            qs = qs.filter(division_id=self.request.query_params["division"])
+        if self.request.query_params.get("competition"):
+            qs = qs.filter(division__competition_id=self.request.query_params["competition"])
+        return qs
+
+class RecordResultView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    def post(self, request, match_id):
+        match = get_object_or_404(EngineMatch, pk=match_id)
+        if not can_manage(request.user, match.division.competition):
+            raise PermissionDenied("You are not authorised to record results.")
+        result = record_result(match, request.data.get("games"), request.user)
+        return Response(EngineMatchSerializer(result).data)
+
+class ScheduleMatchView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    def patch(self, request, match_id):
+        match = get_object_or_404(EngineMatch, pk=match_id)
+        if not can_manage(request.user, match.division.competition):
+            raise PermissionDenied("You are not authorised to schedule matches.")
+        if match.status in ["COMPLETED", "WALKOVER", "CANCELLED"]:
+            raise ValidationError("Closed matches cannot be rescheduled.")
+        starts_at = request.data.get("scheduled_at")
+        court_name = request.data.get("court_name", "")
+        if not starts_at:
+            raise ValidationError({"scheduled_at": "This field is required."})
+        from django.utils.dateparse import parse_datetime
+        dt = parse_datetime(starts_at) if isinstance(starts_at, str) else None
+        if dt is None:
+            raise ValidationError({"scheduled_at": "Use an ISO-8601 datetime."})
+        if timezone.is_naive(dt):
+            raise ValidationError({"scheduled_at": "Datetime must include a timezone offset."})
+        match.scheduled_at = dt
+        match.court_name = str(court_name)[:60]
+        if match.participant_a_id and match.participant_b_id:
+            match.status = "SCHEDULED"
+        match.save(update_fields=["scheduled_at", "court_name", "status"])
+        CompetitionEvent.objects.create(competition=match.division.competition, division=match.division, actor=request.user, event_type="MATCH_SCHEDULED", description=f"Scheduled {match.label}.", metadata={"match_id": str(match.pk), "court": match.court_name, "scheduled_at": dt.isoformat()})
+        return Response(EngineMatchSerializer(match).data)
+
+class CourtListCreateView(generics.ListCreateAPIView):
+    serializer_class = CompetitionCourtSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CompetitionCourt.objects.filter(competition_id=self.kwargs["competition_id"])
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to manage courts.")
+        serializer.save(competition=competition)
+
+class StandingsView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    def get(self, request, division_id):
+        division = get_object_or_404(CompetitionDivision, pk=division_id)
+        if division.format != "ROUND_ROBIN":
+            raise ValidationError("Standings are available for round-robin divisions.")
+        rows = round_robin_standings(division)
+        payload = []
+        for rank, row in enumerate(rows, start=1):
+            p = row["participant"]
+            payload.append({"rank": rank, "participant_id": p.pk, "name": p.display_name, "played": row["played"], "won": row["won"], "lost": row["lost"], "games_for": row["games_for"], "games_against": row["games_against"], "game_difference": row["games_for"]-row["games_against"], "points_for": row["points_for"], "points_against": row["points_against"], "point_difference": row["points_for"]-row["points_against"]})
+        return Response(payload)
+
+class CompetitionEventListView(generics.ListAPIView):
+    serializer_class = CompetitionEventSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CompetitionEvent.objects.filter(competition_id=self.kwargs["competition_id"])

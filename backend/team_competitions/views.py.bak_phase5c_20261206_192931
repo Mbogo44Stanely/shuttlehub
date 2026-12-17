@@ -1,0 +1,225 @@
+from django.shortcuts import get_object_or_404
+from django.core.exceptions import ValidationError as DjangoValidationError
+from rest_framework import generics, permissions
+from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from .models import CampusTeam, TeamRosterMember, CompetitionPool, PoolTeam, TeamTie, TeamTieMatch
+from .serializers import (CampusTeamSerializer, TeamRosterMemberSerializer,
+    CompetitionPoolSerializer, PoolTeamSerializer, TeamTieSerializer, TeamTieMatchSerializer)
+from sport.models import Competition
+from competition_engine.models import CompetitionManager
+from .services import record_team_tie_match_result
+
+def can_manage(user, competition, capability="can_manage_draws"):
+    if user.is_staff or user.is_superuser:
+        return True
+
+    allowed = {"can_manage_draws", "can_record_results", "can_schedule"}
+    if capability not in allowed:
+        return False
+
+    return CompetitionManager.objects.filter(
+        competition=competition,
+        user=user,
+        **{capability: True}
+    ).exists()
+
+class CompetitionScopedCreateMixin:
+    permission_classes = [permissions.IsAuthenticated]
+    def check_manager(self, competition):
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to manage this competition.")
+
+class CampusTeamListCreateView(generics.ListCreateAPIView):
+    serializer_class = CampusTeamSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CampusTeam.objects.filter(competition_id=self.kwargs["competition_id"]).select_related("university")
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to manage this competition.")
+        serializer.save(competition=competition)
+
+class RosterListCreateView(generics.ListCreateAPIView):
+    serializer_class = TeamRosterMemberSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return TeamRosterMember.objects.filter(team_id=self.kwargs["team_id"]).select_related("player")
+    def perform_create(self, serializer):
+        team = get_object_or_404(CampusTeam, pk=self.kwargs["team_id"])
+        if not can_manage(self.request.user, team.competition):
+            raise PermissionDenied("You are not authorised to manage this roster.")
+        serializer.save(team=team)
+
+class PoolListCreateView(generics.ListCreateAPIView):
+    serializer_class = CompetitionPoolSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return CompetitionPool.objects.filter(competition_id=self.kwargs["competition_id"])
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to manage pools.")
+        serializer.save(competition=competition)
+
+class PoolTeamListCreateView(generics.ListCreateAPIView):
+    serializer_class = PoolTeamSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return PoolTeam.objects.filter(pool_id=self.kwargs["pool_id"]).select_related("team")
+    def perform_create(self, serializer):
+        pool = get_object_or_404(CompetitionPool, pk=self.kwargs["pool_id"])
+        if not can_manage(self.request.user, pool.competition):
+            raise PermissionDenied("You are not authorised to allocate pool teams.")
+        serializer.save(pool=pool)
+
+class TeamTieListCreateView(generics.ListCreateAPIView):
+    serializer_class = TeamTieSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return TeamTie.objects.filter(competition_id=self.kwargs["competition_id"]).prefetch_related("matches")
+    def perform_create(self, serializer):
+        competition = get_object_or_404(Competition, pk=self.kwargs["competition_id"])
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied("You are not authorised to create team ties.")
+        serializer.save(competition=competition)
+
+class TeamTieMatchListCreateView(generics.ListCreateAPIView):
+    serializer_class = TeamTieMatchSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    def get_queryset(self):
+        return TeamTieMatch.objects.filter(tie_id=self.kwargs["tie_id"])
+    def perform_create(self, serializer):
+        tie = get_object_or_404(TeamTie, pk=self.kwargs["tie_id"])
+        if not can_manage(self.request.user, tie.competition):
+            raise PermissionDenied("You are not authorised to configure tie matches.")
+        serializer.save(tie=tie)
+
+class TeamTieMatchResultView(generics.UpdateAPIView):
+    serializer_class = TeamTieMatchSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    http_method_names = ["post", "head", "options"]
+
+    def get_object(self):
+        return get_object_or_404(
+            TeamTieMatch,
+            pk=self.kwargs["match_id"],
+        )
+
+    def post(self, request, *args, **kwargs):
+        match = self.get_object()
+
+        if not can_manage(
+            request.user,
+            match.tie.competition,
+            "can_record_results",
+        ):
+            raise PermissionDenied(
+                "You do not have permission to record competition results."
+            )
+
+        winner_side = request.data.get("winner_side")
+        score_summary = request.data.get("score_summary", "")
+        walkover = request.data.get("walkover", False)
+
+        if not isinstance(walkover, bool):
+            raise ValidationError({
+                "walkover": "This field must be true or false."
+            })
+
+        try:
+            updated = record_team_tie_match_result(
+                match=match,
+                winner_side=winner_side,
+                score_summary=score_summary,
+                actor=request.user,
+                walkover=walkover,
+            )
+        except DjangoValidationError as exc:
+            detail = getattr(exc, "message_dict", None) or exc.messages
+            raise ValidationError(detail)
+
+        return Response(TeamTieMatchSerializer(updated).data)
+
+
+from rest_framework.views import APIView
+from .models import CampusTournamentConfig
+from .serializers import CampusTournamentConfigSerializer
+from .tournament_services import get_campus_seeds, generate_campus_pools
+
+
+class CampusTournamentConfigView(generics.ListCreateAPIView):
+    serializer_class = CampusTournamentConfigSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return CampusTournamentConfig.objects.filter(
+            competition_id=self.kwargs["competition_id"]
+        ).select_related("competition", "previous_config")
+
+    def perform_create(self, serializer):
+        competition = get_object_or_404(
+            Competition,
+            pk=self.kwargs["competition_id"],
+        )
+
+        if not can_manage(self.request.user, competition):
+            raise PermissionDenied(
+                "You are not authorised to configure this tournament."
+            )
+
+        serializer.save(
+            competition=competition,
+            created_by=self.request.user,
+        )
+
+
+class CampusSeedPreviewView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, competition_id):
+        competition = get_object_or_404(Competition, pk=competition_id)
+
+        if not can_manage(request.user, competition):
+            raise PermissionDenied(
+                "You are not authorised to view tournament seeding."
+            )
+
+        config = get_object_or_404(
+            CampusTournamentConfig,
+            competition=competition,
+        )
+
+        return Response({
+            "competition": competition.name,
+            "gender": config.gender,
+            "leg": config.leg,
+            "academic_year": config.academic_year,
+            "seeds": get_campus_seeds(config),
+        })
+
+
+class GenerateCampusPoolsView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, competition_id):
+        competition = get_object_or_404(Competition, pk=competition_id)
+
+        if not can_manage(request.user, competition):
+            raise PermissionDenied(
+                "You are not authorised to generate tournament pools."
+            )
+
+        config = get_object_or_404(
+            CampusTournamentConfig,
+            competition=competition,
+        )
+
+        try:
+            result = generate_campus_pools(config, actor=request.user)
+        except DjangoValidationError as exc:
+            detail = getattr(exc, "message_dict", None) or exc.messages
+            raise ValidationError(detail)
+
+        return Response(result, status=201)

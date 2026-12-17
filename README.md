@@ -21,3 +21,4 @@ Admin: http://127.0.0.1:8000/admin/
 SQLite is the default local database. Configure DATABASE_URL in .env for PostgreSQL.
 Do not expose this starter API publicly before adding object-level permissions,
 approval workflows, rate limiting, HTTPS and production security configuration.
+# shuttlehub
